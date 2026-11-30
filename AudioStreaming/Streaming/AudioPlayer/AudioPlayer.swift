@@ -122,6 +122,42 @@ open class AudioPlayer {
 
     public private(set) var customAttachedNodes = [AVAudioNode]()
 
+    /// The bytes of the stream its source handed to the player since the latest `play`, before
+    /// parsing. Read from any thread. With `progress` and `streamBitrate` it tells a connection
+    /// that delivers the stream too slowly (bytes arrive under the bitrate) from a player that
+    /// stalls on a healthy one (radio-tech-docs#2962).
+    public var bytesReceived: Int {
+        bytesReceivedLock.lock()
+        defer { bytesReceivedLock.unlock() }
+        return receivedBytes
+    }
+
+    /// The bitrate of the stream being read, in bits per second: the one the audio file stream
+    /// reports, else an estimate from the parsed packets; 0 until enough of the stream has been
+    /// parsed. Read from any thread (radio-tech-docs#2962).
+    public var streamBitrate: Double {
+        playerContext.entriesLock.lock()
+        let entry = playerContext.audioReadingEntry ?? playerContext.audioPlayingEntry
+        playerContext.entriesLock.unlock()
+        return entry?.calculatedBitrate() ?? 0
+    }
+
+    private let bytesReceivedLock = NSLock()
+    private var receivedBytes = 0
+
+    /// Adds the bytes a source handed over. Internal for a test.
+    func countReceivedBytes(_ count: Int) {
+        bytesReceivedLock.lock()
+        receivedBytes += count
+        bytesReceivedLock.unlock()
+    }
+
+    private func resetReceivedBytes() {
+        bytesReceivedLock.lock()
+        receivedBytes = 0
+        bytesReceivedLock.unlock()
+    }
+
     /// The current configuration of the player.
     public let configuration: AudioPlayerConfiguration
 
@@ -275,6 +311,7 @@ open class AudioPlayer {
 
     private func play(audioEntry: AudioEntry) {
         audioEntry.delegate = self
+        resetReceivedBytes()
 
         checkRenderWaitingAndNotifyIfNeeded()
         serializationQueue.sync {
@@ -1036,6 +1073,7 @@ extension AudioPlayer: AudioStreamSourceDelegate {
         guard let readingEntry = playerContext.audioReadingEntry, readingEntry.has(same: source) else {
             return
         }
+        countReceivedBytes(data.count)
 
         if !fileStreamProcessor.isFileStreamOpen {
             let openFileStreamStatus = fileStreamProcessor.openFileStream(with: source.audioFileHint)
