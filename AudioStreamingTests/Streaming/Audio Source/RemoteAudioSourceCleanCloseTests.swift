@@ -276,12 +276,16 @@ private final class ClosingStreamServer {
                     + "Content-Type: audio/mpeg\r\n"
                     + "Connection: close\r\n\r\n").utf8)
         case let .contentLength(bodyBytes):
-            var data = Data(("HTTP/1.1 206 Partial Content\r\n"
-                    + "Content-Type: audio/mpeg\r\n"
-                    + "Accept-Ranges: bytes\r\n"
-                    + "Content-Range: bytes 0-1/\(bodyBytes)\r\n"
-                    + "Content-Length: 2\r\n"
-                    + "Connection: close\r\n\r\n").utf8)
+            // One line per element: the `+` chain did not type-check in time under Xcode 27.
+            let head: [String] = [
+                "HTTP/1.1 206 Partial Content",
+                "Content-Type: audio/mpeg",
+                "Accept-Ranges: bytes",
+                "Content-Range: bytes 0-1/\(bodyBytes)",
+                "Content-Length: 2",
+                "Connection: close",
+            ]
+            var data = Data((head.joined(separator: "\r\n") + "\r\n\r\n").utf8)
             data.append(Data([0, 0]))
             return data
         }
