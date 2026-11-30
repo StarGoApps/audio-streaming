@@ -7,12 +7,12 @@ on:
       - hotfix
   pull_request:
     branches: 
-      - '*'
+      - '**'
 
 jobs:
   test:
     name: Test Swift Package
-    runs-on: macOS-latest
+    runs-on: macos-15-intel   # arm64 hosted runners were not acquired on 2026-11-30 (capacity); Intel runs the same package tests
     env: 
        DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
     steps:
