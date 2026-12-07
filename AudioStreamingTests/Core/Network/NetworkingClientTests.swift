@@ -77,4 +77,24 @@ final class NetworkingClientTests: XCTestCase {
         XCTAssertEqual(responseCompletion?.response?.statusCode, 200)
         XCTAssertNotNil(receivedData)
     }
+
+    /// radio-tech-docs#3114: `RemoteAudioSource.close()` and the header request's own response handler
+    /// both take the header request out of the task map, and they run on different queues, so one of
+    /// them can find the stream already gone. That second removal has to be a no-op: it used to reach
+    /// BiMap's `assertionFailure` and trap every Debug build whenever another stream was still in the map
+    /// (seen as a crash on tapping a geo-blocked station, whose 503 ends playback).
+    func testRemovingAStreamTwiceLeavesTheOtherStreamsInPlace() {
+        let networking = NetworkingClient()
+        let url = URL(string: "http://127.0.0.1:\(server.port)/get")!
+        let removed = networking.stream(request: URLRequest(url: url))
+        let kept = networking.stream(request: URLRequest(url: url))
+
+        networking.remove(task: removed)
+        networking.remove(task: removed)
+
+        XCTAssertNil(networking.sessionTask(for: removed))
+        XCTAssertNotNil(networking.sessionTask(for: kept))
+        networking.remove(task: kept)
+        XCTAssertNil(networking.sessionTask(for: kept))
+    }
 }
