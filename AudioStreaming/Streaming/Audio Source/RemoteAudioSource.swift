@@ -228,7 +228,8 @@ public class RemoteAudioSource: AudioStreamSource {
         }
     }
 
-    private func doPerfomOpen(seek seekOffset: Int) {
+    /// Opens the audio stream. Internal, not private, for the reopen test.
+    func doPerfomOpen(seek seekOffset: Int) {
         let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset)
         let stream = networkingClient.stream(request: urlRequest)
         streamRequest = stream
