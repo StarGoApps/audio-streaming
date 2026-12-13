@@ -80,9 +80,11 @@ final class NetworkingClient {
 
     func remove(task: NetworkDataStream) {
         tasksLock.withLock {
-            if !tasks.isEmpty {
-                tasks[task] = nil
-            }
+            // `RemoteAudioSource.close()` and the header request's response handler both remove the
+            // header request, on different queues, so the second one can find it already gone. BiMap
+            // asserts on a missing key, which trapped Debug builds (radio-tech-docs#3114): check first.
+            guard tasks[task] != nil else { return }
+            tasks[task] = nil
         }
     }
 
