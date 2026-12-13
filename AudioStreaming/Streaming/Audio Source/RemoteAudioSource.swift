@@ -230,12 +230,18 @@ public class RemoteAudioSource: AudioStreamSource {
 
     private func doPerfomOpen(seek seekOffset: Int) {
         let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset)
-        streamRequest = networkingClient.stream(request: urlRequest)
-            .responseStream { [weak self] event in
-                guard let self = self else { return }
+        let stream = networkingClient.stream(request: urlRequest)
+        streamRequest = stream
+        stream.responseStream { [weak self] event in
+            // As the header request's answer: on the source's queue, the one `seek` and `close`
+            // run on (they reset the state `handleResponse` writes), and only while this stream is
+            // still the source's current one (radio-tech-docs#3278).
+            self?.underlyingQueue.async { [weak self] in
+                guard let self, self.streamRequest == stream else { return }
                 self.handleResponse(event: event)
             }
-            .resume()
+        }
+        .resume()
 
         metadataStreamProcessor.delegate = self
     }
@@ -245,44 +251,64 @@ public class RemoteAudioSource: AudioStreamSource {
         let task: NetworkDataStream = networkingClient.stream(request: urlRequest)
         initialStreamRequest = task
         task.responseStream { [weak self] event in
-            switch event {
-            case let .response(urlResponse):
-                guard let self else { return }
-                self.parseResponseHeader(response: urlResponse)
-                task.cancel()
-                self.networkingClient.remove(task: task)
-                if self.initialStreamRequest == task {
-                    self.initialStreamRequest = nil
-                }
-                completion()
-            case let .stream(.failure(error)):
-                // This request is also the first step of every reconnect (`retryOnError` → `seek`),
-                // so its failure has to go through the retry path like the stream's own failure;
-                // dropping it leaves the source with no request and no pending retry.
-                self?.handleFailedStreamEvent(error: error)
-            default:
-                break
+            // The stream answers on the networking client's queue, while `close` and `seek` write
+            // `initialStreamRequest` and `streamRequest` on the source's queue: handle the answer on
+            // the source's queue too. And only while this request is still the source's current one:
+            // a `close` or `seek` that came first has cancelled it, and opening a stream for it now
+            // would leave that stream in the task map for ever (radio-tech-docs#3278).
+            self?.underlyingQueue.async { [weak self] in
+                guard let self, self.initialStreamRequest == task else { return }
+                self.handleInitialResponse(event: event, task: task, completion: completion)
             }
         }.resume()
     }
 
+    /// The header request's answer, on the source's queue, for the source's current header request.
+    private func handleInitialResponse(event: NetworkDataStream.ResponseEvent,
+                                       task: NetworkDataStream,
+                                       completion: () -> Void)
+    {
+        switch event {
+        case let .response(urlResponse):
+            parseResponseHeader(response: urlResponse)
+            task.cancel()
+            networkingClient.remove(task: task)
+            initialStreamRequest = nil
+            completion()
+        case let .stream(.failure(error)):
+            // This request is also the first step of every reconnect (`retryOnError` → `seek`),
+            // so its failure has to go through the retry path like the stream's own failure;
+            // dropping it leaves the source with no request and no pending retry.
+            handleFailedStreamEvent(error: error)
+        default:
+            break
+        }
+    }
+
     private func handleMp4Files() {
         mp4Restructure.optimizeIfNeeded { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case let .success(value):
-                if let value {
-                    self.addStreamOperation {
-                        let audioCount = self.processAudio(data: value.initialData)
-                        self.relativePosition += audioCount
-                    }
-                    self.doPerfomOpen(seek: value.mdatOffset)
-                } else {
-                    self.doPerfomOpen(seek: 0)
-                }
-            case let .failure(failure):
-                self.delegate?.errorOccurred(source: self, error: failure)
+            // The restructure answers on the networking client's queue; `doPerfomOpen` writes
+            // `streamRequest`, which the source's queue owns (radio-tech-docs#3278).
+            self?.underlyingQueue.async { [weak self] in
+                self?.handleMp4Restructure(result: result)
             }
+        }
+    }
+
+    private func handleMp4Restructure(result: Result<RemoteMp4Restructure.RestructuredData?, Error>) {
+        switch result {
+        case let .success(value):
+            if let value {
+                addStreamOperation {
+                    let audioCount = self.processAudio(data: value.initialData)
+                    self.relativePosition += audioCount
+                }
+                doPerfomOpen(seek: value.mdatOffset)
+            } else {
+                doPerfomOpen(seek: 0)
+            }
+        case let .failure(failure):
+            delegate?.errorOccurred(source: self, error: failure)
         }
     }
 
