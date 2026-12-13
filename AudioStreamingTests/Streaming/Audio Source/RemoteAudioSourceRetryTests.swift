@@ -15,7 +15,8 @@ final class RemoteAudioSourceRetryTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
-        source?.close()
+        // On the source's queue, as `AudioPlayer` closes it: its answers land there (radio-tech-docs#3278, #3154).
+        if let source { source.underlyingQueue.sync { source.close() } }
         source = nil
         server?.stop()
         server = nil
