@@ -141,6 +141,30 @@ final class RemoteAudioSourceThreadingTests: XCTestCase {
         XCTAssertEqual(left, 0, "a stream stayed in the networking client's map after close")
     }
 
+    /// `doPerfomOpen` replaces `streamRequest`. The stream it replaces must leave the task map, or it
+    /// stays there (and streaming) for ever. Open → reopen → close leaves the map empty. Red before
+    /// the fix: the first stream stayed.
+    func test_Reopening_Takes_The_Replaced_Stream_Out_Of_The_Task_Map() throws {
+        let queue = DispatchQueue(label: "remote.audio.source.threading.tests.reopen")
+        let networking = NetworkingClient()
+        let received = expectation(description: "audio arrived")
+        received.assertForOverFulfill = false
+        let source = try makeSource(networking: networking, net: ManualNetStatusProvider(), queue: queue)
+        // The source holds its delegate weakly.
+        let spy = DataSpy { received.fulfill() }
+        source.delegate = spy
+
+        queue.sync { source.seek(at: 0) }
+        wait(for: [received], timeout: 10)
+        queue.sync { source.doPerfomOpen(seek: 0) }
+        let duringReopen = networking.tasksLock.withLock { networking.tasks.leftValues.count }
+        XCTAssertEqual(duringReopen, 1, "the replaced stream stayed in the map next to the new one")
+        queue.sync { source.close() }
+
+        let left = networking.tasksLock.withLock { networking.tasks.leftValues.count }
+        XCTAssertEqual(left, 0, "a stream stayed in the networking client's map after close")
+    }
+
     /// Open/close cycles at the pace of a listener switching stations, with the header answers
     /// landing in between. After the last `close` the task map is empty. Under Thread Sanitizer
     /// (`swift test --sanitize=thread --filter RemoteAudioSourceThreadingTests`), red before the
