@@ -230,6 +230,14 @@ public class RemoteAudioSource: AudioStreamSource {
 
     /// Opens the audio stream. Internal, not private, for the reopen test.
     func doPerfomOpen(seek seekOffset: Int) {
+        // The stream this replaces has to leave the networking client's task map: no later `close`
+        // reaches it once `streamRequest` points elsewhere, so it stayed there, streaming, for ever
+        // (radio-tech-docs#3278).
+        if let previous = streamRequest {
+            previous.cancel()
+            networkingClient.remove(task: previous)
+            streamRequest = nil
+        }
         let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset)
         let stream = networkingClient.stream(request: urlRequest)
         streamRequest = stream
