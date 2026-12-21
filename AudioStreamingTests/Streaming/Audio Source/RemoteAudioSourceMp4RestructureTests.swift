@@ -34,17 +34,7 @@ final class RemoteAudioSourceMp4RestructureTests: XCTestCase {
     func test_A_Restructure_Answer_After_Close_Opens_Nothing() throws {
         let queue = DispatchQueue(label: "remote.audio.source.mp4.tests.stale-answer")
         let networking = NetworkingClient()
-        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(server.port)/live.m4a"))
-        let source = RemoteAudioSource(networking: networking,
-                                       metadataStreamSource: MetadataStreamProcessor(parser: MetadataParser().eraseToAnyParser()),
-                                       icycastHeadersProcessor: IcycastHeadersProcessor(),
-                                       netStatusProvider: Mp4ConnectedNetStatusProvider(),
-                                       retrier: Retrier(interval: .seconds(1), maxInterval: 5, underlyingQueue: queue),
-                                       url: url,
-                                       httpMethod: nil,
-                                       httpBody: nil,
-                                       underlyingQueue: queue,
-                                       httpHeaders: [:])
+        let source = try makeSource(networking: networking, queue: queue)
         let spy = Mp4SourceSpy()
         source.delegate = spy
 
@@ -72,6 +62,52 @@ final class RemoteAudioSourceMp4RestructureTests: XCTestCase {
         let left = networking.tasksLock.withLock { networking.tasks.leftValues.count }
         XCTAssertEqual(left, atClose, "the restructure answer opened a stream on a closed source")
         XCTAssertEqual(spy.errors, 0, "a closed source reported an error")
+    }
+
+    /// The positive control of the test above: the same server and the same answer, with no `close`
+    /// before it. The guard must let a current answer through: the source opens its stream (the
+    /// third request reaches the server and its stream joins the task map), and `close` then takes
+    /// that stream out of the map.
+    func test_A_Restructure_Answer_Before_Close_Opens_The_Stream() throws {
+        let queue = DispatchQueue(label: "remote.audio.source.mp4.tests.current-answer")
+        let networking = NetworkingClient()
+        let source = try makeSource(networking: networking, queue: queue)
+        let spy = Mp4SourceSpy()
+        source.delegate = spy
+
+        queue.sync { source.seek(at: 0) }
+        XCTAssertEqual(server.restructureRequested.wait(timeout: .now() + 10), .success,
+                       "the source never asked to check the mp4")
+        // The restructure check's own stream (see the test above).
+        let beforeAnswer = networking.tasksLock.withLock { networking.tasks.leftValues.count }
+
+        server.releaseRestructureAnswer()
+        XCTAssertEqual(server.streamRequested.wait(timeout: .now() + 10), .success,
+                       "the restructure answer did not open the stream")
+        queue.sync {}
+
+        XCTAssertEqual(server.requestCount, 3, "header + check + stream = 3")
+        let open = networking.tasksLock.withLock { networking.tasks.leftValues.count }
+        XCTAssertEqual(open, beforeAnswer + 1, "the opened stream is not in the task map")
+
+        queue.sync { source.close() }
+        let left = networking.tasksLock.withLock { networking.tasks.leftValues.count }
+        XCTAssertEqual(left, beforeAnswer, "close left the opened stream in the task map")
+        XCTAssertEqual(spy.errors, 0, "the source reported an error")
+    }
+
+    private func makeSource(networking: NetworkingClient, queue: DispatchQueue) throws -> RemoteAudioSource {
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(server.port)/live.m4a"))
+        return RemoteAudioSource(networking: networking,
+                                 metadataStreamSource: MetadataStreamProcessor(parser: MetadataParser().eraseToAnyParser()),
+                                 icycastHeadersProcessor: IcycastHeadersProcessor(),
+                                 netStatusProvider: Mp4ConnectedNetStatusProvider(),
+                                 retrier: Retrier(interval: .seconds(1), maxInterval: 5, underlyingQueue: queue),
+                                 url: url,
+                                 httpMethod: nil,
+                                 httpBody: nil,
+                                 underlyingQueue: queue,
+                                 httpHeaders: [:])
     }
 }
 
@@ -110,6 +146,8 @@ private final class Mp4LoopbackServer {
 
     let restructureRequested = DispatchSemaphore(value: 0)
     let restructureAnswerSent = DispatchSemaphore(value: 0)
+    /// Signalled when a request after the check arrives: the stream the restructure answer opens.
+    let streamRequested = DispatchSemaphore(value: 0)
 
     var requestCount: Int { lock.withLock { _requestCount } }
 
@@ -163,29 +201,43 @@ private final class Mp4LoopbackServer {
     private func serve(_ connection: NWConnection) {
         connections.append(connection)
         connection.start(queue: queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] content, _, _, _ in
+        receiveRequest(on: connection, received: Data())
+    }
+
+    /// Reads until the end of the request's headers (`\r\n\r\n`), however many reads that takes.
+    private func receiveRequest(on connection: NWConnection, received: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] content, _, isComplete, error in
             guard let self else { return }
-            let request = String(decoding: content ?? Data(), as: UTF8.self)
-            let index: Int = self.lock.withLock {
-                self._requestCount += 1
-                return self._requestCount
-            }
-            if request.contains("bytes=0-1\r\n") {
-                let header = "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\n"
-                    + "Content-Range: bytes 0-1/100000\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
-                connection.send(content: Data(header.utf8) + Data([0x00, 0x00]),
-                                completion: .contentProcessed { _ in connection.cancel() })
+            let data = received + (content ?? Data())
+            if data.range(of: Data("\r\n\r\n".utf8)) == nil {
+                if error == nil, !isComplete { self.receiveRequest(on: connection, received: data) }
                 return
             }
+            self.answer(String(decoding: data, as: UTF8.self), on: connection)
+        }
+    }
+
+    private func answer(_ request: String, on connection: NWConnection) {
+        let index: Int = lock.withLock {
+            _requestCount += 1
+            return _requestCount
+        }
+        if request.contains("bytes=0-1\r\n") {
             let header = "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\n"
-                + "Content-Range: bytes 0-99999/100000\r\nConnection: close\r\n\r\n"
-            connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in })
-            if index == 2 {
-                self.held = connection
-                self.restructureRequested.signal()
-            } else {
-                self.sendBody(connection) {}
-            }
+                + "Content-Range: bytes 0-1/100000\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+            connection.send(content: Data(header.utf8) + Data([0x00, 0x00]),
+                            completion: .contentProcessed { _ in connection.cancel() })
+            return
+        }
+        let header = "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\n"
+            + "Content-Range: bytes 0-99999/100000\r\nConnection: close\r\n\r\n"
+        connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in })
+        if index == 2 {
+            held = connection
+            restructureRequested.signal()
+        } else {
+            sendBody(connection) {}
+            streamRequested.signal()
         }
     }
 
