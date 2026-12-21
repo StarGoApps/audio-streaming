@@ -38,7 +38,7 @@ final class RemoteAudioSourceMp4RestructureTests: XCTestCase {
         let source = RemoteAudioSource(networking: networking,
                                        metadataStreamSource: MetadataStreamProcessor(parser: MetadataParser().eraseToAnyParser()),
                                        icycastHeadersProcessor: IcycastHeadersProcessor(),
-                                       netStatusProvider: Mp4ManualNetStatusProvider(),
+                                       netStatusProvider: Mp4ConnectedNetStatusProvider(),
                                        retrier: Retrier(interval: .seconds(1), maxInterval: 5, underlyingQueue: queue),
                                        url: url,
                                        httpMethod: nil,
@@ -77,7 +77,7 @@ final class RemoteAudioSourceMp4RestructureTests: XCTestCase {
 
 // MARK: - Helpers
 
-private final class Mp4ManualNetStatusProvider: NetStatusProvider {
+private final class Mp4ConnectedNetStatusProvider: NetStatusProvider {
     var isConnected: Bool { true }
     var connectionType: NetConnectionType { .wifi(connected: true) }
     func start(connectionChange _: @escaping (NetConnectionType) -> Void) {}
@@ -106,7 +106,6 @@ private final class Mp4LoopbackServer {
     private var connections: [NWConnection] = []
     private var _requestCount = 0
     private var held: NWConnection?
-    private var released = false
     private(set) var port: UInt16 = 0
 
     let restructureRequested = DispatchSemaphore(value: 0)
@@ -141,7 +140,6 @@ private final class Mp4LoopbackServer {
     func releaseRestructureAnswer() {
         queue.async { [weak self] in
             guard let self else { return }
-            self.released = true
             if let connection = self.held {
                 self.held = nil
                 self.sendBody(connection) { self.restructureAnswerSent.signal() }
@@ -182,7 +180,7 @@ private final class Mp4LoopbackServer {
             let header = "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\n"
                 + "Content-Range: bytes 0-99999/100000\r\nConnection: close\r\n\r\n"
             connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in })
-            if index == 2, !self.released {
+            if index == 2 {
                 self.held = connection
                 self.restructureRequested.signal()
             } else {

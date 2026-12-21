@@ -304,10 +304,8 @@ public class RemoteAudioSource: AudioStreamSource {
         let generation = openGeneration
         mp4Restructure.optimizeIfNeeded { [weak self] result in
             // The restructure answers on the networking client's queue; `doPerfomOpen` writes
-            // `streamRequest`, which the source's queue owns (radio-tech-docs#3278). And only while
-            // no `close` has come since the check started: an answer after `close` used to open a
-            // stream on a closed source, which no later `close` took out of the task map
-            // (radio-tech-docs#3413).
+            // `streamRequest`, which the source's queue owns (radio-tech-docs#3278). An answer from
+            // before the last `close` is dropped (`openGeneration`, radio-tech-docs#3413).
             self?.underlyingQueue.async { [weak self] in
                 guard let self, self.openGeneration == generation else { return }
                 self.handleMp4Restructure(result: result)
