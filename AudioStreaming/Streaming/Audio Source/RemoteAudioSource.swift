@@ -34,6 +34,12 @@ public class RemoteAudioSource: AudioStreamSource {
     /// and take it out of the networking client's task map, as it does `streamRequest`; it used to
     /// be cancelled once it answered and never removed (radio-tech-docs#2432).
     private var initialStreamRequest: NetworkDataStream?
+    /// Bumped by every `close`. The mp4 restructure check (`handleMp4Files`) answers through its own
+    /// requests, so it cannot be matched to `streamRequest` or `initialStreamRequest` the way the
+    /// other answers are: it remembers the generation it started in, and an answer from an older
+    /// generation is dropped (radio-tech-docs#3413). Confined to the source's queue like the rest of
+    /// #3278's state, with the same exception: `AudioPlayer.deinit` closes its entry off that queue.
+    private var openGeneration = 0
 
     private var additionalRequestHeaders: [String: String]
 
@@ -145,6 +151,7 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     public func close() {
+        openGeneration &+= 1
         retrierTimeout.cancel()
         streamOperationQueue.isSuspended = false
         streamOperationQueue.cancelAllOperations()
@@ -295,11 +302,14 @@ public class RemoteAudioSource: AudioStreamSource {
     }
 
     private func handleMp4Files() {
+        let generation = openGeneration
         mp4Restructure.optimizeIfNeeded { [weak self] result in
             // The restructure answers on the networking client's queue; `doPerfomOpen` writes
-            // `streamRequest`, which the source's queue owns (radio-tech-docs#3278).
+            // `streamRequest`, which the source's queue owns (radio-tech-docs#3278). An answer from
+            // before the last `close` is dropped (`openGeneration`, radio-tech-docs#3413).
             self?.underlyingQueue.async { [weak self] in
-                self?.handleMp4Restructure(result: result)
+                guard let self, self.openGeneration == generation else { return }
+                self.handleMp4Restructure(result: result)
             }
         }
     }
