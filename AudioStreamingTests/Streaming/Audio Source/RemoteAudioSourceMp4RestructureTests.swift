@@ -282,6 +282,68 @@ final class RemoteAudioSourceMp4RestructureTests: XCTestCase {
         XCTAssertEqual(spy.errors, 0, "the source reported an error")
     }
 
+    /// The check of a source's second open loses its connection. The first open's check was stopped on
+    /// purpose, once it had decided, and that must not hide this failure. Red before the fix: the
+    /// failure was taken for the one of the stopped check, so the source reported nothing and hung.
+    func test_A_Check_That_Fails_On_The_Second_Open_Is_Reported() throws {
+        let queue = DispatchQueue(label: "remote.audio.source.mp4.tests.second-open")
+        let networking = NetworkingClient()
+        let source = try makeSource(networking: networking, queue: queue)
+        let spy = Mp4SourceSpy()
+        source.delegate = spy
+
+        queue.sync { source.seek(at: 0) }
+        XCTAssertEqual(server.restructureRequested.wait(timeout: .now() + 10), .success,
+                       "the source never asked to check the mp4")
+        server.releaseRestructureAnswer()
+        XCTAssertEqual(server.streamRequested.wait(timeout: .now() + 10), .success,
+                       "the restructure answer did not open the stream")
+        XCTAssertEqual(spy.errors, 0, "the first open reported an error")
+
+        server.check = .lost
+        queue.sync { source.seek(at: 0) }
+        XCTAssertEqual(server.restructureRequested.wait(timeout: .now() + 10), .success,
+                       "the second open never asked to check the mp4")
+        assertTheCheckReportsOneFailure(source: source, spy: spy, networking: networking, queue: queue)
+    }
+
+    /// A check whose answer ends before it can decide: a body of nothing but the `ftyp`. Red before
+    /// the fix: no answer at all, so the source hung with no request and no error.
+    func test_A_Check_That_Ends_Undecided_Is_Reported() throws {
+        try assertUndecidedCheckIsReported(.short)
+    }
+
+    /// The same for an error page in place of the file.
+    func test_A_Check_Answered_With_An_Error_Page_Is_Reported() throws {
+        try assertUndecidedCheckIsReported(.errorPage)
+    }
+
+    private func assertUndecidedCheckIsReported(_ check: Mp4LoopbackServer.Check) throws {
+        server.check = check
+        let queue = DispatchQueue(label: "remote.audio.source.mp4.tests.undecided")
+        let networking = NetworkingClient()
+        let source = try makeSource(networking: networking, queue: queue)
+        let spy = Mp4SourceSpy()
+        source.delegate = spy
+
+        queue.sync { source.seek(at: 0) }
+        XCTAssertEqual(server.restructureRequested.wait(timeout: .now() + 10), .success,
+                       "the source never asked to check the mp4")
+        assertTheCheckReportsOneFailure(source: source, spy: spy, networking: networking, queue: queue)
+        XCTAssertEqual(server.requestCount, 2, "a failed check opened a stream (header + check = 2)")
+    }
+
+    private func assertTheCheckReportsOneFailure(source: RemoteAudioSource, spy: Mp4SourceSpy,
+                                                 networking: NetworkingClient, queue: DispatchQueue)
+    {
+        XCTAssertEqual(spy.errorReported.wait(timeout: .now() + 3), .success,
+                       "the check failed and the source reported nothing")
+        queue.sync {}
+        XCTAssertEqual(spy.errors, 1, "a failed check reports one error")
+        XCTAssertEqual(taskCount(networking), 0, "the failed check stayed in the task map")
+        queue.sync { source.close() }
+    }
+
     private func taskCount(_ networking: NetworkingClient) -> Int {
         networking.tasksLock.withLock { networking.tasks.leftValues.count }
     }
@@ -314,9 +376,13 @@ private final class Mp4SourceSpy: AudioStreamSourceDelegate {
     private let lock = UnfairLock()
     private var _errors = 0
     var errors: Int { lock.withLock { _errors } }
+    let errorReported = DispatchSemaphore(value: 0)
 
     func dataAvailable(source _: CoreAudioStreamSource, data _: Data) {}
-    func errorOccurred(source _: CoreAudioStreamSource, error _: Error) { lock.withLock { _errors += 1 } }
+    func errorOccurred(source _: CoreAudioStreamSource, error _: Error) {
+        lock.withLock { _errors += 1 }
+        errorReported.signal()
+    }
     func endOfFileOccurred(source _: CoreAudioStreamSource) {}
     func metadataReceived(data _: [String: String]) {}
 }
@@ -337,6 +403,12 @@ private final class Mp4LoopbackServer {
         case notOptimized
         /// The same file from a server that ignores ranges (200), which keeps sending.
         case notOptimizedNoRanges
+        /// `ftyp`, then the connection is gone, with most of the promised body missing.
+        case lost
+        /// `ftyp` and a proper end: nothing to decide on.
+        case short
+        /// A 503 with an HTML body.
+        case errorPage
     }
 
     private let listener: NWListener
@@ -493,6 +565,16 @@ private final class Mp4LoopbackServer {
             let header = "HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nConnection: close\r\n\r\n"
             send(Data(header.utf8) + Self.mdatFirst, on: connection)
             keepSending(on: connection)
+        case .lost:
+            sendHeader(on: connection, contentLength: 100_000)
+            sendLast(Self.ftyp, on: connection)
+        case .short:
+            sendHeader(on: connection, contentLength: Self.ftyp.count)
+            sendLast(Self.ftyp, on: connection)
+        case .errorPage:
+            let page = "<html><body>503 Service Unavailable</body></html>"
+            sendLast(Data(("HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\n"
+                    + "Content-Length: \(page.utf8.count)\r\nConnection: close\r\n\r\n" + page).utf8), on: connection)
         }
         restructureRequested.signal()
     }
@@ -506,6 +588,10 @@ private final class Mp4LoopbackServer {
 
     private func send(_ data: Data, on connection: NWConnection) {
         connection.send(content: data, completion: .contentProcessed { _ in })
+    }
+
+    private func sendLast(_ data: Data, on connection: NWConnection) {
+        connection.send(content: data, completion: .contentProcessed { _ in connection.cancel() })
     }
 
     /// 2 KB every 2 ms until the client goes away.
