@@ -40,8 +40,6 @@ final class RemoteMp4Restructure {
 
     private let mp4Restructure: Mp4Restructure
 
-    private var ignoreFailureDueToCancel: Bool = false
-
     init(url: URL,
          networking: NetworkingClient,
          underlyingQueue: DispatchQueue,
@@ -122,7 +120,6 @@ final class RemoteMp4Restructure {
                     break // keep streaming until decision can be made
                 case .optimized:
                     audioData = Data()
-                    ignoreFailureDueToCancel = true
                     cancel()
                     completion(.success(nil))
                 case let .needsRestructure(moovOffset):
@@ -134,7 +131,6 @@ final class RemoteMp4Restructure {
                         completion(.failure(Mp4RestructureError.nonOptimizedMp4AndServerCannotSeek))
                         return
                     }
-                    ignoreFailureDueToCancel = true
                     fetchAndRestructureMoovAtom(offset: moovOffset) { [weak self] result in
                         switch result {
                         case let .success(value):
@@ -150,11 +146,6 @@ final class RemoteMp4Restructure {
                 completion(.failure(Mp4RestructureError.invalidAtomSize))
             }
         case let .stream(.failure(error)):
-            // Ignore the error if it was caused by our intentional cancel
-            if ignoreFailureDueToCancel {
-                ignoreFailureDueToCancel = false
-                break
-            }
             let nsError = error as NSError
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
                 break
@@ -162,7 +153,11 @@ final class RemoteMp4Restructure {
             cancel()
             completion(.failure(Mp4RestructureError.networkError(error)))
         case .complete:
-            break
+            // The answer ended (a short body, an error page) and nothing was decided: a decision
+            // would have cancelled the check. Without an answer the source would hang.
+            audioData = Data()
+            cancel()
+            completion(.failure(Mp4RestructureError.unableToRestructureData))
         }
     }
 
