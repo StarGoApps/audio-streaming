@@ -177,7 +177,7 @@ final class Mp4Restructure {
                         // We only have header; store minimal info
                         let start = atomOffset
                         let end = min(data.count, atomOffset + headerSize)
-                        let ftypData = data[start ..< end]
+                        let ftypData = Data(data[start ..< end]) // a copy: a slice would hold the whole buffer
                         let ftyp = MP4Atom(type: atomType, size: 0, offset: atomOffset, data: ftypData)
                         self.ftyp = ftyp
                     }
@@ -228,7 +228,7 @@ final class Mp4Restructure {
             case Atoms.ftyp:
                 let start = atomOffset
                 let end = atomOffset + atomSize
-                let ftypData = data[start ..< end]
+                let ftypData = Data(data[start ..< end]) // a copy: a slice would hold the whole buffer
                 let ftyp = MP4Atom(type: atomType, size: atomSize, offset: atomOffset, data: ftypData)
                 self.ftyp = ftyp
                 atoms.append(ftyp)
